@@ -2,7 +2,7 @@
 #   Mon-Fri 23:00 IST (17:30 UTC) -> stop  (Friday's stop lasts the weekend)
 #   Mon-Fri 06:30 IST (01:00 UTC) -> start (ready by about 07:00)
 
-name: Dev ECS office hours
+name: Dev ECS Schedule
 
 on:
   schedule:

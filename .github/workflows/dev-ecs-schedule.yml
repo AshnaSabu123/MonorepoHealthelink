@@ -1,0 +1,71 @@
+# Stops the dev ECS services at night and starts them in the morning (IST).
+#   Mon-Fri 23:00 IST (17:30 UTC) -> stop  (Friday's stop lasts the weekend)
+#   Mon-Fri 06:30 IST (01:00 UTC) -> start (ready by about 07:00)
+
+name: Dev ECS office hours
+
+on:
+  schedule:
+    - cron: "30 17 * * 1-5" # stop, 23:00 IST Mon-Fri
+    - cron: "0 1 * * 1-5"   # start, 06:30 IST Mon-Fri
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "start or stop"
+        type: choice
+        options: [start, stop]
+        default: start
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: dev-ecs-office-hours
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  CLUSTER: nexus-dev-techbd-org-ClusterEB0386A7-Ap4WIyyJoyYD
+  SERVICES: >-
+    hub-fhir-use1-dev-HubFHIRService7676F776-r0TgGOjAEiJR
+    hub-csv-use1-dev-HubCSVService1929D289-v3nCfolEkGfe
+    hub-ui-use1-dev-fhirService62DD1E46-ooLeaMs7Zqvv
+
+jobs:
+  office-hours:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Work out start or stop
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            action="${{ inputs.action }}"
+          elif [ "${{ github.event.schedule }}" = "30 17 * * 1-5" ]; then
+            action=stop
+          else
+            action=start
+          fi
+          if [ "$action" = "stop" ]; then echo "COUNT=0" >> "$GITHUB_ENV"; else echo "COUNT=1" >> "$GITHUB_ENV"; fi
+          echo "Action: $action"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEV_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set task count
+        run: |
+          set -euo pipefail
+          for svc in $SERVICES; do
+            # Set autoscaling min/max first so autoscaling doesn't undo the change
+            aws application-autoscaling register-scalable-target \
+              --service-namespace ecs \
+              --resource-id "service/$CLUSTER/$svc" \
+              --scalable-dimension ecs:service:DesiredCount \
+              --min-capacity "$COUNT" --max-capacity "$COUNT"
+            aws ecs update-service --cluster "$CLUSTER" --service "$svc" \
+              --desired-count "$COUNT" --query 'service.serviceName' --output text
+            echo "$svc -> $COUNT"
+          done

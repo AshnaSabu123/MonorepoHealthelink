@@ -1,56 +1,102 @@
-# Stops the dev ECS services at night and starts them in the morning (IST).
-#   Mon-Fri 23:00 IST (17:30 UTC) -> stop  (Friday's stop lasts the weekend)
-#   Mon-Fri 06:30 IST (01:00 UTC) -> start (ready by about 07:00)
+# Turns the dev ECS services on and off. Replaces "Dev ECS office hours"
+# and "Start dev ECS service" with a single workflow.
+#
+# Schedule (IST). GitHub cron uses UTC only, and scheduled runs can start 10-15 minutes late:
+#   Mon-Fri 23:00 IST (17:30 UTC) -> off  (Friday's stop lasts the weekend)
+#   Mon-Fri 06:30 IST (01:00 UTC) -> on   (ready by about 07:00)
+#
+# By hand: Actions > "Dev ECS on/off" > Run workflow, then pick on or off.
+#   service: leave it blank to use the default services below, or type a name
+#            (or several names separated by spaces)
+#   count:   number of tasks when turning on (default 1)
+# A manual "on" stays on until the next scheduled 23:00 IST stop.
+#
+# Setup (once):
+#   - Repository variable AWS_DEV_ROLE_ARN = IAM role GitHub assumes (OIDC). It needs
+#     ecs:DescribeServices, ecs:UpdateService,
+#     application-autoscaling:DescribeScalableTargets,
+#     application-autoscaling:RegisterScalableTarget
+#   - Optional repository variable DEV_ECS_CLUSTER, which overrides the cluster below
 
-name: Dev ECS Schedule
+name: Dev ECS on/off
 
 on:
   schedule:
-    - cron: "30 17 * * 1-5" # stop, 23:00 IST Mon-Fri
-    - cron: "0 1 * * 1-5"   # start, 06:30 IST Mon-Fri
+    - cron: "30 17 * * 1-5" # off, 23:00 IST Mon-Fri
+    - cron: "0 1 * * 1-5"   # on,  06:30 IST Mon-Fri
   workflow_dispatch:
     inputs:
       action:
-        description: "start or stop"
+        description: "Turn the services on or off"
         type: choice
-        options: [start, stop]
-        default: start
+        options: ["on", "off"]
+        default: "on"
+      service:
+        description: "ECS service name(s), separated by spaces. Leave blank for the default services"
+        required: false
+        default: ""
+      count:
+        description: "Number of tasks when turning on"
+        required: false
+        default: "1"
 
 permissions:
   id-token: write
   contents: read
 
 concurrency:
-  group: dev-ecs-office-hours
+  group: dev-ecs-on-off
   cancel-in-progress: false
 
 env:
   AWS_REGION: us-east-1
-  CLUSTER: nexus-dev-techbd-org-ClusterEB0386A7-Ap4WIyyJoyYD
-  SERVICES: >-
+  CLUSTER: ${{ vars.DEV_ECS_CLUSTER || 'nexus-dev-techbd-org-ClusterEB0386A7-Ap4WIyyJoyYD' }}
+  DEFAULT_SERVICES: >-
     hub-fhir-use1-dev-HubFHIRService7676F776-r0TgGOjAEiJR
     hub-csv-use1-dev-HubCSVService1929D289-v3nCfolEkGfe
-    hub-ui-use1-dev-fhirService62DD1E46-ooLeaMs7Zqvv
 
 jobs:
-  office-hours:
+  on-off:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
-      - name: Work out start or stop
+      - name: Work out on or off
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_SERVICE: ${{ inputs.service }}
+          INPUT_COUNT: ${{ inputs.count }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            action="${{ inputs.action }}"
-          elif [ "${{ github.event.schedule }}" = "30 17 * * 1-5" ]; then
-            action=stop
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            action="$INPUT_ACTION"
+          elif [ "$SCHEDULE" = "30 17 * * 1-5" ]; then
+            action=off
           else
-            action=start
+            action=on
           fi
-          if [ "$action" = "stop" ]; then echo "COUNT=0" >> "$GITHUB_ENV"; else echo "COUNT=1" >> "$GITHUB_ENV"; fi
-          echo "Action: $action"
+
+          if [ "$action" = "off" ]; then
+            count=0
+          else
+            count="${INPUT_COUNT:-1}"
+            if ! [[ "$count" =~ ^[0-9]+$ ]] || [ "$count" -lt 1 ]; then
+              echo "::error::count must be a whole number of 1 or more, got '$count'"
+              exit 1
+            fi
+          fi
+
+          services="${INPUT_SERVICE:-$DEFAULT_SERVICES}"
+          {
+            echo "ACTION=$action"
+            echo "COUNT=$count"
+            echo "SERVICES=$(echo $services)"
+          } >> "$GITHUB_ENV"
+          echo "Action: $action, tasks: $count, services: $(echo $services)"
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6 # v6 runs on Node 24
         with:
           role-to-assume: ${{ vars.AWS_DEV_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
@@ -58,14 +104,43 @@ jobs:
       - name: Set task count
         run: |
           set -euo pipefail
+          changed=""
           for svc in $SERVICES; do
+            read -r desired running <<<"$(aws ecs describe-services --cluster "$CLUSTER" --services "$svc" \
+              --query 'services[0].[desiredCount,runningCount]' --output text)"
+            echo "$svc: desired=$desired running=$running"
+
             # Set autoscaling min/max first so autoscaling doesn't undo the change
-            aws application-autoscaling register-scalable-target \
-              --service-namespace ecs \
-              --resource-id "service/$CLUSTER/$svc" \
-              --scalable-dimension ecs:service:DesiredCount \
-              --min-capacity "$COUNT" --max-capacity "$COUNT"
+            resource_id="service/$CLUSTER/$svc"
+            has_target=$(aws application-autoscaling describe-scalable-targets \
+              --service-namespace ecs --resource-ids "$resource_id" \
+              --query 'length(ScalableTargets)' --output text)
+            if [ "$has_target" != "0" ]; then
+              aws application-autoscaling register-scalable-target \
+                --service-namespace ecs \
+                --resource-id "$resource_id" \
+                --scalable-dimension ecs:service:DesiredCount \
+                --min-capacity "$COUNT" --max-capacity "$COUNT"
+              echo "  autoscaling min/max set to $COUNT"
+            fi
+
+            if [ "$desired" = "$COUNT" ]; then
+              echo "  already at $COUNT, skipping"
+              continue
+            fi
+
             aws ecs update-service --cluster "$CLUSTER" --service "$svc" \
-              --desired-count "$COUNT" --query 'service.serviceName' --output text
-            echo "$svc -> $COUNT"
+              --desired-count "$COUNT" --query 'service.serviceName' --output text >/dev/null
+            echo "  desired count set to $COUNT"
+            changed="$changed $svc"
           done
+          echo "CHANGED=$changed" >> "$GITHUB_ENV"
+
+      - name: Wait until the services are healthy
+        if: env.ACTION == 'on' && env.CHANGED != ''
+        run: |
+          set -euo pipefail
+          aws ecs wait services-stable --cluster "$CLUSTER" --services $CHANGED
+          aws ecs describe-services --cluster "$CLUSTER" --services $CHANGED \
+            --query 'services[].{service:serviceName,desired:desiredCount,running:runningCount}' \
+            --output table

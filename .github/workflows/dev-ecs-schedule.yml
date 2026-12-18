@@ -31,7 +31,7 @@ env:
   DEFAULT_SERVICES: >-
     hub-fhir-use1-dev-HubFHIRService7676F776-r0TgGOjAEiJR
     hub-csv-use1-dev-HubCSVService1929D289-v3nCfolEkGfe
-	hub-ui-use1-dev-fhirService62DD1E46-ooLeaMs7Zqvv
+    hub-ui-use1-dev-fhirService62DD1E46-ooLeaMs7Zqvv
 
 jobs:
   on-off:

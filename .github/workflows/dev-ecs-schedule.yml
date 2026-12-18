@@ -12,10 +12,6 @@ on:
         description: "ECS service name(s), separated by spaces. Leave blank for the default services"
         required: false
         default: ""
-      count:
-        description: "Number of tasks when turning on"
-        required: false
-        default: "1"
 
 permissions:
   id-token: write
@@ -42,19 +38,14 @@ jobs:
         env:
           INPUT_ACTION: ${{ inputs.action }}
           INPUT_SERVICE: ${{ inputs.service }}
-          INPUT_COUNT: ${{ inputs.count }}
         run: |
           set -euo pipefail
           action="$INPUT_ACTION"
 
-          if [ "$action" = "off" ]; then
+            if [ "$action" = "off" ]; then
             count=0
           else
-            count="${INPUT_COUNT:-1}"
-            if ! [[ "$count" =~ ^[0-9]+$ ]] || [ "$count" -lt 1 ]; then
-              echo "::error::count must be a whole number of 1 or more, got '$count'"
-              exit 1
-            fi
+            count=1
           fi
 
           services="${INPUT_SERVICE:-$DEFAULT_SERVICES}"

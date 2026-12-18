@@ -1,29 +1,6 @@
-# Turns the dev ECS services on and off. Replaces "Dev ECS office hours"
-# and "Start dev ECS service" with a single workflow.
-#
-# Schedule (IST). GitHub cron uses UTC only, and scheduled runs can start 10-15 minutes late:
-#   Mon-Fri 23:00 IST (17:30 UTC) -> off  (Friday's stop lasts the weekend)
-#   Mon-Fri 06:30 IST (01:00 UTC) -> on   (ready by about 07:00)
-#
-# By hand: Actions > "Dev ECS on/off" > Run workflow, then pick on or off.
-#   service: leave it blank to use the default services below, or type a name
-#            (or several names separated by spaces)
-#   count:   number of tasks when turning on (default 1)
-# A manual "on" stays on until the next scheduled 23:00 IST stop.
-#
-# Setup (once):
-#   - Repository variable AWS_DEV_ROLE_ARN = IAM role GitHub assumes (OIDC). It needs
-#     ecs:DescribeServices, ecs:UpdateService,
-#     application-autoscaling:DescribeScalableTargets,
-#     application-autoscaling:RegisterScalableTarget
-#   - Optional repository variable DEV_ECS_CLUSTER, which overrides the cluster below
-
 name: Dev ECS on/off
 
 on:
-  schedule:
-    - cron: "30 17 * * 1-5" # off, 23:00 IST Mon-Fri
-    - cron: "0 1 * * 1-5"   # on,  06:30 IST Mon-Fri
   workflow_dispatch:
     inputs:
       action:
@@ -54,6 +31,7 @@ env:
   DEFAULT_SERVICES: >-
     hub-fhir-use1-dev-HubFHIRService7676F776-r0TgGOjAEiJR
     hub-csv-use1-dev-HubCSVService1929D289-v3nCfolEkGfe
+	hub-ui-use1-dev-fhirService62DD1E46-ooLeaMs7Zqvv
 
 jobs:
   on-off:
@@ -62,20 +40,12 @@ jobs:
     steps:
       - name: Work out on or off
         env:
-          EVENT: ${{ github.event_name }}
-          SCHEDULE: ${{ github.event.schedule }}
           INPUT_ACTION: ${{ inputs.action }}
           INPUT_SERVICE: ${{ inputs.service }}
           INPUT_COUNT: ${{ inputs.count }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = "workflow_dispatch" ]; then
-            action="$INPUT_ACTION"
-          elif [ "$SCHEDULE" = "30 17 * * 1-5" ]; then
-            action=off
-          else
-            action=on
-          fi
+          action="$INPUT_ACTION"
 
           if [ "$action" = "off" ]; then
             count=0
@@ -98,8 +68,10 @@ jobs:
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6 # v6 runs on Node 24
         with:
-          role-to-assume: ${{ vars.AWS_DEV_ROLE_ARN }}
+          role-to-assume: arn:aws:iam::886436969293:role/aws-oidc-github-GitHubActionsRole4F1BBA26-AWM3Spgvzf46
+          role-session-name: GithubActions
           aws-region: ${{ env.AWS_REGION }}
+          audience: sts.amazonaws.com.
 
       - name: Set task count
         run: |
